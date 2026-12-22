@@ -1,13 +1,16 @@
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import FastAPI
+import cv2
+import ollama
+from chandra.output import parse_markdown
+from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
+from config import GET_OLLAMA_CHAT_CONFIG, MAX_EDGE, MAX_OUTPUT_TOKENS, NUM_CTX
 from db import DataBaseInterface
-from models import models, edges
-from utils import read_base64_img, encode_img_to_base64
-import cv2
+from models import models
+from utils import encode_img_to_base64, read_img_bytes
 
 app = FastAPI()
 
@@ -93,31 +96,68 @@ async def create_model(model: models.AIModel):
         db.close_connection()
 
 
-@app.post("/edges/boundary")
-async def detect_boundary(data: edges.Edge):
-    if data is not None and data.img_data is not None:
+@app.post("/models/get_base64string")
+async def get_base64string(img_path: str):
+    try:
+        img_data = cv2.imread(img_path)
+        b64_str = encode_img_to_base64(img_data=img_data)
+        return {"b64_str": b64_str}
+    except Exception as ex:
+        return {"error": f"Error processing the request: {ex}"}
+
+
+@app.post("/images/detect_edge")
+async def detect_boundary(file: UploadFile = File(...)):
+    img_bytes = await file.read()
+    mime_type = file.content_type
+
+    if img_bytes is not None:
         try:
-            img_data = read_base64_img(data.img_data)
-            if img_data is not None:
-                gray_img = cv2.cvtColor(img_data, cv2.COLOR_BGR2GRAY)
-                blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
-                edges = cv2.Canny(blurred, threshold1=50, threshold2=150)
-                contours, _ = cv2.findContours(
-                    edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                )
-                op_img = img_data.copy()
-                cv2.drawContours(op_img, contours, -1, (0, 255, 0), 2)
-                img_str = encode_img_to_base64(
-                    img_data=op_img, mime_type=data.img_mime_type
-                )
-                return {"op_img": img_str}
+            img_data = read_img_bytes(img_bytes=img_bytes)
+            if img_data is None:
+                return {"error": "Invalid or corrupted image"}
+
+            gray_img = cv2.cvtColor(img_data, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
+            edges = cv2.Canny(blurred, threshold1=50, threshold2=150)
+            contours, _ = cv2.findContours(
+                edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            op_img = img_data.copy()
+            cv2.drawContours(op_img, contours, -1, (0, 255, 0), 2)
+            img_str = encode_img_to_base64(img_data=op_img, mime_type=mime_type)
+            return {"op_img": img_str}
+
         except Exception as ex:
             return {"error": f"Data IO Error: {ex}"}
     return {"error": "No Image"}
 
 
-# img_data = img_data.split(",", 1)[1]
-# img_bytes = base64.b64decode(img_data)
-# np_arr = np.frombuffer(img_bytes, uint8)
-# img_data = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-# img_data = cv2.cvtColor(img_data, cv2.COLOR_BGR2GRAY)
+@app.post("/images/detect_prescription")
+async def detect_prescription(file: UploadFile = File(...)):
+    img_bytes = await file.read()
+
+    if img_bytes is not None:
+        try:
+            img_data = read_img_bytes(img_bytes=img_bytes)
+            if img_data is None:
+                return {"error": "Invalid or corrupted image"}
+            if max(img_data.shape[:2]) > MAX_EDGE:
+                img_data = cv2.resize(
+                    img_data, (MAX_EDGE, MAX_EDGE), interpolation=cv2.INTER_LANCZOS4
+                )
+            img_data = encode_img_to_base64(img_data=img_data)
+            resp = ollama.chat(
+                model="chandra-ocr-2-fixed:latest",
+                messages=GET_OLLAMA_CHAT_CONFIG([img_data]),
+                think=False,
+                options={"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT_TOKENS},
+            )
+            result = resp["message"]["content"]
+            result = parse_markdown(result)
+            return {"prescription": result}
+
+        except Exception as ex:
+            print(f"Unable to process request: {ex}")
+            return {"error": f"Unable to process request: {ex}"}
+    return {"error": "No Image"}

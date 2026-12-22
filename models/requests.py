@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 
 
-class Edge(BaseModel):
+class RequestBody(BaseModel):
     img_data: str
     img_mime_type: str
